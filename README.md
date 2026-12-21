@@ -2,8 +2,16 @@
 
 The input subsystem of the SHER family: it turns physical device activity — keyboards, mice, touchscreens, tablets, game controllers — into a single canonical, ordered, timestamped event stream, and hands it to SHER-Display without ever letting Linux keycodes, evdev paths, or HID reports leak past the boundary.
 
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
-[![CI](../SHER-INPUT/actions/workflows/ci.yml/badge.svg)](../SHER-INPUT/actions/workflows/ci.yml)
+<!-- badges:start -->
+[![License](https://img.shields.io/github/license/Mullassery/SHER-INPUT)](https://github.com/Mullassery/SHER-INPUT/blob/main/LICENSE)
+
+[![CI](https://github.com/Mullassery/SHER-INPUT/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Mullassery/SHER-INPUT/actions/workflows/ci.yml)
+
+[![GitHub Stars](https://img.shields.io/github/stars/Mullassery/SHER-INPUT?style=social)](https://github.com/Mullassery/SHER-INPUT/stargazers)
+[![GitHub Forks](https://img.shields.io/github/forks/Mullassery/SHER-INPUT?style=social)](https://github.com/Mullassery/SHER-INPUT/forks)
+[![Last Commit](https://img.shields.io/github/last-commit/Mullassery/SHER-INPUT)](https://github.com/Mullassery/SHER-INPUT/commits/main)
+[![Open Issues](https://img.shields.io/github/issues/Mullassery/SHER-INPUT)](https://github.com/Mullassery/SHER-INPUT/issues)
+<!-- badges:end -->
 
 ## What it is
 

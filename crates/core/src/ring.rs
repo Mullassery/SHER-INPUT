@@ -8,8 +8,10 @@
 //!
 //! # Safety / invariants
 //! - Capacity MUST be a power of two.
-//! - Only one producer may call [`InputRingBuffer::push`] concurrently/serially with respect
-//!   to other producers; only one consumer may call [`InputRingBuffer::pop`].
+//! - Only one producer may push and only one consumer may pop. Safe code gets
+//!   this from [`InputRingBuffer::split`] or [`InputRingBuffer::channel`], whose
+//!   [`Producer`] and [`Consumer`] handles cannot be cloned; the raw
+//!   [`InputRingBuffer::push`] and [`InputRingBuffer::pop`] are `unsafe`.
 //! - [`RawInputEvent`] must be [`Copy`] (or trivially movable). Do not rely on destructors
 //!   running in the producer on push failure in an ISR.
 //! - Indices use wrapping arithmetic with masking; the buffer always leaves one slot empty
@@ -17,7 +19,9 @@
 
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// Raw hardware/input sample suitable for lock-free transfer across a ring buffer.
 ///
@@ -119,14 +123,51 @@ impl<T, const N: usize> InputRingBuffer<T, N> {
         head.wrapping_sub(tail) == self.usable_capacity()
     }
 
+    /// Split the buffer into its producer and consumer handles.
+    ///
+    /// Each handle can be moved to its own thread but not cloned, and the
+    /// buffer stays mutably borrowed while they exist, so safe code can
+    /// never have two producers or two consumers.
+    ///
+    /// ```compile_fail,E0599
+    /// let mut ring = sher_input_core::InputRingBuffer::<u32, 8>::new();
+    /// let (producer, _consumer) = ring.split();
+    /// let second = producer.clone(); // a second producer is refused
+    /// ```
+    ///
+    /// ```compile_fail,E0133
+    /// let mut ring = sher_input_core::InputRingBuffer::<u32, 8>::new();
+    /// let shared = &ring;
+    /// shared.push(1); // the raw method is unsafe
+    /// ```
+    pub fn split(&mut self) -> (Producer<&Self>, Consumer<&Self>) {
+        let ring: &Self = self;
+        (Producer { ring }, Consumer { ring })
+    }
+
+    /// Create a heap-allocated buffer and return its owned producer and
+    /// consumer handles (`'static`, for handing to separate threads).
+    pub fn channel() -> (Producer<Arc<Self>>, Consumer<Arc<Self>>) {
+        let ring = Arc::new(Self::new());
+        (
+            Producer {
+                ring: Arc::clone(&ring),
+            },
+            Consumer { ring },
+        )
+    }
+
     /// Attempt to push an element. Returns `Err(PushError::Full(value))` if full.
     ///
-    /// # Safety / correctness
-    /// Only one producer may call this method at a time (SPSC). This method uses
-    /// `Ordering::Acquire` when loading `tail` and `Ordering::Release` when storing
-    /// `head` to synchronize with the consumer.
+    /// Prefer [`Producer::push`], which enforces the single-producer rule.
+    ///
+    /// # Safety
+    /// No other thread may call `push` on this buffer while this call runs
+    /// (single producer). Two concurrent producers would write the same slot.
+    /// This method uses `Ordering::Acquire` when loading `tail` and
+    /// `Ordering::Release` when storing `head` to synchronize with the consumer.
     #[inline]
-    pub fn push(&self, value: T) -> Result<(), PushError<T>> {
+    pub unsafe fn push(&self, value: T) -> Result<(), PushError<T>> {
         let head = self.head.load(Ordering::Relaxed);
         let tail = self.tail.load(Ordering::Acquire);
         if head.wrapping_sub(tail) >= self.usable_capacity() {
@@ -146,11 +187,15 @@ impl<T, const N: usize> InputRingBuffer<T, N> {
 
     /// Attempt to pop an element. Returns `None` if empty.
     ///
-    /// # Safety / correctness
-    /// Only one consumer may call this method at a time (SPSC). Uses `Ordering::Acquire`
-    /// when loading `head` and `Ordering::Release` when storing `tail`.
+    /// Prefer [`Consumer::pop`], which enforces the single-consumer rule.
+    ///
+    /// # Safety
+    /// No other thread may call `pop` or `clear` on this buffer while this
+    /// call runs (single consumer); two consumers could read one slot twice.
+    /// Uses `Ordering::Acquire` when loading `head` and `Ordering::Release`
+    /// when storing `tail`.
     #[inline]
-    pub fn pop(&self) -> Option<T> {
+    pub unsafe fn pop(&self) -> Option<T> {
         let tail = self.tail.load(Ordering::Relaxed);
         let head = self.head.load(Ordering::Acquire);
         if tail == head {
@@ -168,10 +213,79 @@ impl<T, const N: usize> InputRingBuffer<T, N> {
 
     /// Clear all elements from the consumer side, dropping them.
     ///
-    /// This is only safe when there is no concurrent producer/consumer activity.
-    /// For SPSC it should be called when stopped or from the consumer thread.
-    pub fn clear(&self) {
+    /// # Safety
+    /// Same contract as [`pop`](Self::pop): only the single consumer may call it.
+    pub unsafe fn clear(&self) {
+        // SAFETY: forwarded to the caller.
+        while unsafe { self.pop() }.is_some() {}
+    }
+}
+
+/// The producing end of an [`InputRingBuffer`]: `Send`, not `Clone`.
+///
+/// `B` is `&InputRingBuffer` (from [`InputRingBuffer::split`]) or
+/// `Arc<InputRingBuffer>` (from [`InputRingBuffer::channel`]).
+pub struct Producer<B> {
+    ring: B,
+}
+
+/// The consuming end of an [`InputRingBuffer`]: `Send`, not `Clone`.
+pub struct Consumer<B> {
+    ring: B,
+}
+
+impl<T, const N: usize, B: Deref<Target = InputRingBuffer<T, N>>> Producer<B> {
+    /// Attempt to push an element. Returns `Err(PushError::Full(value))` if full.
+    #[inline]
+    pub fn push(&mut self, value: T) -> Result<(), PushError<T>> {
+        // SAFETY: a buffer has at most one Producer (split borrows it
+        // mutably, channel creates the only one) and `&mut self` serialises
+        // calls through it, so there is a single producer.
+        unsafe { self.ring.push(value) }
+    }
+
+    /// True if the buffer has no free slots.
+    #[inline]
+    pub fn is_full(&self) -> bool {
+        self.ring.is_full()
+    }
+
+    /// Number of elements waiting to be consumed.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.ring.len()
+    }
+
+    /// True if nothing is waiting to be consumed.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ring.is_empty()
+    }
+}
+
+impl<T, const N: usize, B: Deref<Target = InputRingBuffer<T, N>>> Consumer<B> {
+    /// Attempt to pop an element. Returns `None` if empty.
+    #[inline]
+    pub fn pop(&mut self) -> Option<T> {
+        // SAFETY: as for Producer::push, there is exactly one Consumer.
+        unsafe { self.ring.pop() }
+    }
+
+    /// Drop every element currently in the buffer.
+    pub fn clear(&mut self) {
         while self.pop().is_some() {}
+    }
+
+    /// Number of elements available to pop.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.ring.len()
+    }
+
+    /// True if the buffer contains no elements.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ring.is_empty()
     }
 }
 
@@ -183,14 +297,17 @@ impl<T, const N: usize> Default for InputRingBuffer<T, N> {
 
 // SAFETY: `InputRingBuffer` can be shared across threads for SPSC handoff only if
 // `T: Send`. The buffer uses atomics for synchronization and `UnsafeCell`-like
-// access is properly synchronized via Acquire/Release. Only one producer and one
-// consumer may access at a time.
+// access is properly synchronized via Acquire/Release. Sharing is sound because
+// the only safe ways to push and pop are the single Producer and Consumer
+// handles; `push`, `pop` and `clear` on a shared reference are `unsafe` and
+// carry the single-producer/single-consumer contract.
 unsafe impl<T: Send, const N: usize> Send for InputRingBuffer<T, N> {}
 unsafe impl<T: Send, const N: usize> Sync for InputRingBuffer<T, N> {}
 
 impl<T, const N: usize> Drop for InputRingBuffer<T, N> {
     fn drop(&mut self) {
-        while let Some(v) = self.pop() {
+        // SAFETY: `&mut self` means no other producer or consumer exists.
+        while let Some(v) = unsafe { self.pop() } {
             drop(v);
         }
     }
@@ -204,7 +321,8 @@ mod tests {
 
     #[test]
     fn fifo_order() {
-        let rb = InputRingBuffer::<RawInputEvent, 8>::new();
+        let mut ring = InputRingBuffer::<RawInputEvent, 8>::new();
+        let (mut tx, mut rx) = ring.split();
         let e1 = RawInputEvent {
             event_type: 1,
             code: 30,
@@ -217,45 +335,47 @@ mod tests {
             value: 0,
             timestamp: 200,
         };
-        assert!(rb.push(e1).is_ok());
-        assert!(rb.push(e2).is_ok());
-        assert_eq!(rb.pop().unwrap(), e1);
-        assert_eq!(rb.pop().unwrap(), e2);
-        assert!(rb.pop().is_none());
+        assert!(tx.push(e1).is_ok());
+        assert!(tx.push(e2).is_ok());
+        assert_eq!(rx.pop().unwrap(), e1);
+        assert_eq!(rx.pop().unwrap(), e2);
+        assert!(rx.pop().is_none());
     }
 
     #[test]
     fn full_detection() {
-        let rb = InputRingBuffer::<u32, 4>::new(); // usable 3
-        assert_eq!(rb.usable_capacity(), 3);
-        assert!(rb.push(1).is_ok());
-        assert!(rb.push(2).is_ok());
-        assert!(rb.push(3).is_ok());
-        assert!(matches!(rb.push(4), Err(PushError::Full(4))));
-        assert_eq!(rb.pop().unwrap(), 1);
-        assert!(rb.push(4).is_ok());
+        let mut ring = InputRingBuffer::<u32, 4>::new(); // usable 3
+        assert_eq!(ring.usable_capacity(), 3);
+        let (mut tx, mut rx) = ring.split();
+        assert!(tx.push(1).is_ok());
+        assert!(tx.push(2).is_ok());
+        assert!(tx.push(3).is_ok());
+        assert!(matches!(tx.push(4), Err(PushError::Full(4))));
+        assert_eq!(rx.pop().unwrap(), 1);
+        assert!(tx.push(4).is_ok());
     }
 
     #[test]
     fn wraparound() {
-        let rb = InputRingBuffer::<u32, 8>::new();
+        let mut ring = InputRingBuffer::<u32, 8>::new();
+        let (mut tx, mut rx) = ring.split();
         for i in 0..1000 {
             let v = i as u32;
             loop {
-                match rb.push(v) {
+                match tx.push(v) {
                     Ok(()) => break,
                     Err(PushError::Full(_)) => {
-                        let _ = rb.pop();
+                        let _ = rx.pop();
                     }
                 }
             }
             if i % 3 == 0 {
-                let _ = rb.pop();
+                let _ = rx.pop();
             }
         }
         // drain remaining
         let mut count = 0;
-        while rb.pop().is_some() {
+        while rx.pop().is_some() {
             count += 1;
         }
         assert!(count < 8);
@@ -263,8 +383,7 @@ mod tests {
 
     #[test]
     fn concurrent_spsc() {
-        let rb = Arc::new(InputRingBuffer::<u64, 256>::new());
-        let rb2 = rb.clone();
+        let (mut rb2, mut rb3) = InputRingBuffer::<u64, 256>::channel();
         let producer = thread::spawn(move || {
             for i in 0..10_000u64 {
                 loop {
@@ -279,7 +398,6 @@ mod tests {
                 }
             }
         });
-        let rb3 = rb.clone();
         let mut received = Vec::with_capacity(10_000);
         let consumer = thread::spawn(move || {
             let mut missing = 0;
@@ -303,5 +421,26 @@ mod tests {
         for (i, v) in received.iter().enumerate() {
             assert_eq!(*v as usize, i);
         }
+    }
+
+    #[test]
+    fn handles_are_send_but_not_clone() {
+        fn is_send<X: Send>() {}
+        is_send::<Producer<Arc<InputRingBuffer<u64, 8>>>>();
+        is_send::<Consumer<Arc<InputRingBuffer<u64, 8>>>>();
+        // `Producer: !Clone` is checked by the compile_fail doctest on `split`.
+    }
+
+    #[test]
+    fn dropping_the_buffer_drops_queued_values() {
+        let marker = Arc::new(());
+        {
+            let mut ring = InputRingBuffer::<Arc<()>, 4>::new();
+            let (mut tx, _rx) = ring.split();
+            tx.push(Arc::clone(&marker)).unwrap();
+            tx.push(Arc::clone(&marker)).unwrap();
+            assert_eq!(Arc::strong_count(&marker), 3);
+        }
+        assert_eq!(Arc::strong_count(&marker), 1);
     }
 }
